@@ -1,0 +1,54 @@
+################################################################################
+# azure-event-hub service — Azure permissions of the worker
+#
+# The worker manages event hubs, their consumer groups and their shared access
+# policies (control plane), so the data-plane roles (Azure Event Hubs Data
+# Owner/Sender/Receiver) do not help. This module creates a custom role with
+# exactly those rights, scoped to the one namespace, and assigns it to the
+# worker's identity there; plus, when the OpenTofu state lives in Azure,
+# Storage Blob Data Contributor on its container. Nothing at subscription
+# level: the service does not register resource providers.
+#
+# The caller configures the azurerm provider with an identity that can create
+# role definitions and assignments on the namespace (Owner or User Access
+# Administrator there).
+################################################################################
+
+locals {
+  namespace_name = element(split("/", var.eventhub_namespace_id), length(split("/", var.eventhub_namespace_id)) - 1)
+  role_name      = coalesce(var.role_name, "nullplatform-event-hub-${local.namespace_name}")
+}
+
+resource "azurerm_role_definition" "event_hub" {
+  name        = local.role_name
+  scope       = var.eventhub_namespace_id
+  description = "nullplatform azure-event-hub service: manage event hubs, their consumer groups and shared access policies in namespace ${local.namespace_name}."
+
+  permissions {
+    actions = [
+      "Microsoft.EventHub/namespaces/read",
+      # Event hubs, their consumer groups and authorization rules, including
+      # authorizationRules/listKeys/action to read a link's connection string.
+      "Microsoft.EventHub/namespaces/eventhubs/*",
+    ]
+    not_actions = []
+  }
+
+  assignable_scopes = [var.eventhub_namespace_id]
+}
+
+resource "azurerm_role_assignment" "event_hub" {
+  scope              = var.eventhub_namespace_id
+  role_definition_id = azurerm_role_definition.event_hub.role_definition_resource_id
+  principal_id       = var.principal_id
+  principal_type     = var.principal_type
+}
+
+resource "azurerm_role_assignment" "tfstate" {
+  count = var.tfstate_container_id == null ? 0 : 1
+
+  scope                = var.tfstate_container_id
+  role_definition_name = "Storage Blob Data Contributor"
+  principal_id         = var.principal_id
+  principal_type       = var.principal_type
+}

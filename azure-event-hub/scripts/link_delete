@@ -1,0 +1,25 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# unlink: deletes the link's shared access policy, which revokes its connection string at
+# once, and its consumer group with the offsets it held.
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/lib/context"
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/lib/tofu"
+# shellcheck source=lib/link
+source "$SERVICE_PATH/scripts/lib/link"
+
+: "${LINK_ID:?LINK_ID is required}"
+if [ -z "$(echo "$STORED" | jq -r '.eventhub_name // empty')" ]; then
+  echo "The service has no event hub; nothing to revoke"
+  exit 0
+fi
+validate_name
+
+# Destroy with listen=true so the consumer group is in the configuration: whatever the
+# link had, both are imported when present and destroyed.
+run_tofu permissions "$SERVICE_ID/links/$LINK_ID" destroy "$(link_vars true true)" \
+  "azurerm_eventhub_authorization_rule.this=$EVENTHUB_ID/authorizationRules/$POLICY_NAME" \
+  "azurerm_eventhub_consumer_group.this[0]=$EVENTHUB_ID/consumerGroups/$CONSUMER_GROUP_NAME"
+echo "Revoked policy $POLICY_NAME and removed consumer group $CONSUMER_GROUP_NAME on event hub $EVENTHUB_NAME"

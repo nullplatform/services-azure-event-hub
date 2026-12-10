@@ -1,0 +1,15 @@
+# Azure Event Hub service: static configuration, not shown in the UI.
+#
+# EVERY KEY IS OPTIONAL and the file can stay as shipped. A value set here wins over the
+# worker environment (it is a pin); an organization normally sets the environment of the
+# np-azure-event-hub worker instead (README, Install) and never edits this file.
+#
+# NEVER put a secret here: the file is committed and baked into the image.
+
+# Existing Event Hubs namespace the event hubs are created in. The service never
+# creates or deletes namespaces. Otherwise from $EVENTHUB_NAMESPACE (required).
+eventhub_namespace: ""
+
+# Resource group of that namespace. Otherwise from $EVENTHUB_RESOURCE_GROUP, then
+# $RESOURCE_GROUP (the one a nullplatform Azure agent already carries).
+resource_group_name: ""
