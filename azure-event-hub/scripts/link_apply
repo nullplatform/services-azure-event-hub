@@ -1,0 +1,55 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# link / link-update: a shared access policy for this link on the service's event hub, and,
+# when it listens, its own consumer group; handed to the application through the link's
+# exported attributes.
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/lib/context"
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/lib/tofu"
+# shellcheck source=lib/link
+source "$SERVICE_PATH/scripts/lib/link"
+
+: "${LINK_ID:?LINK_ID is required}"
+[ -n "$(echo "$STORED" | jq -r '.eventhub_name // empty')" ] || die "the service has no event hub yet; wait for its creation to finish"
+validate_name
+
+# Permissions are set on the link create and fixed afterwards.
+PERMS=$(echo "$CONTEXT" | jq -c '.parameters.permissions // .parameters.attributes.permissions // .link.attributes.permissions // {}')
+SEND=$(echo "$PERMS" | jq -r 'if .send == null then true else .send end')
+LISTEN=$(echo "$PERMS" | jq -r 'if .listen == null then true else .listen end')
+for v in "$SEND" "$LISTEN"; do
+  [[ "$v" =~ ^(true|false)$ ]] || die "permissions must be booleans, got '$v'"
+done
+[ "$SEND" = "true" ] || [ "$LISTEN" = "true" ] || die "the link needs at least Send or Listen"
+if [ "$LISTEN" = "true" ] && [ "$(echo "$STORED" | jq -r '.namespace_sku // empty')" = "Basic" ]; then
+  die "the namespace is Basic, which has no consumer groups besides \$Default: listening links need Standard or higher"
+fi
+
+echo "link=$LINK_ID eventhub=$EVENTHUB_NAME policy=$POLICY_NAME send=$SEND listen=$LISTEN consumer_group=$([ "$LISTEN" = "true" ] && echo "$CONSUMER_GROUP_NAME" || echo none)"
+
+VARS=$(link_vars "$SEND" "$LISTEN")
+IMPORTS=()
+if [ "$ACTION_TYPE" != "create" ]; then
+  IMPORTS+=("azurerm_eventhub_authorization_rule.this=$EVENTHUB_ID/authorizationRules/$POLICY_NAME")
+  [ "$LISTEN" = "true" ] && IMPORTS+=("azurerm_eventhub_consumer_group.this[0]=$EVENTHUB_ID/consumerGroups/$CONSUMER_GROUP_NAME")
+fi
+run_tofu permissions "$SERVICE_ID/links/$LINK_ID" apply "$VARS" ${IMPORTS[@]+"${IMPORTS[@]}"}
+
+CONNECTION_STRING=$(tofu -chdir="$TOFU_WORK_DIR" output -raw connection_string)
+CONSUMER_GROUP=$(tofu -chdir="$TOFU_WORK_DIR" output -raw consumer_group)
+[ -n "$CONNECTION_STRING" ] || die "the policy has no connection string"
+
+ATTRS=$(jq -n \
+  --argjson permissions "$(jq -n --argjson s "$SEND" --argjson l "$LISTEN" '{send: $s, listen: $l}')" \
+  --arg connection_string "$CONNECTION_STRING" \
+  --arg namespace "$NAMESPACE_FQDN" \
+  --arg name "$EVENTHUB_NAME" \
+  --arg consumer_group "$CONSUMER_GROUP" \
+  --arg policy "$POLICY_NAME" \
+  '{permissions: $permissions, eventhub_connection_string: $connection_string,
+    eventhub_namespace: $namespace, eventhub_name: $name,
+    eventhub_consumer_group: $consumer_group, policy_name: $policy}')
+np link patch --id "$LINK_ID" --body "$(jq -n --argjson attrs "$ATTRS" '{attributes: $attrs}')" >/dev/null
+echo "Link $LINK_ID: eventhub_namespace=$NAMESPACE_FQDN eventhub_name=$EVENTHUB_NAME eventhub_consumer_group=${CONSUMER_GROUP:-none} eventhub_connection_string=****"

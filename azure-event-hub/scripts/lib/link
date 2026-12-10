@@ -1,0 +1,25 @@
+#!/bin/bash
+# Sourced by the link scripts after lib/context: the names of the link's policy and
+# consumer group, and the variables of the permissions module.
+# shellcheck disable=SC2034  # the variables are read by the scripts that source this file
+
+# Both derived from the link id: the same link always maps to the same Azure resources.
+LINK_SAFE_ID=$(printf '%s' "$LINK_ID" | tr -cd 'A-Za-z0-9-')
+POLICY_NAME="np-link-$LINK_SAFE_ID"
+CONSUMER_GROUP_NAME="np-link-$LINK_SAFE_ID"
+
+# link_vars <send> <listen>: the permissions module's variables as JSON.
+link_vars() {
+  jq -n \
+    --arg subscription_id "$SUBSCRIPTION_ID" \
+    --arg resource_group_name "$RESOURCE_GROUP" \
+    --arg namespace_name "$NAMESPACE_NAME" \
+    --arg eventhub_name "$EVENTHUB_NAME" \
+    --arg policy_name "$POLICY_NAME" \
+    --arg consumer_group_name "$CONSUMER_GROUP_NAME" \
+    --argjson send "$1" --argjson listen "$2" \
+    '{subscription_id: $subscription_id, resource_group_name: $resource_group_name,
+      namespace_name: $namespace_name, eventhub_name: $eventhub_name,
+      policy_name: $policy_name, consumer_group_name: $consumer_group_name,
+      send: $send, listen: $listen}'
+}

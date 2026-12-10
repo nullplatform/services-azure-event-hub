@@ -1,0 +1,4 @@
+steps:
+  - name: create link policy and consumer group
+    type: script
+    file: $SERVICE_PATH/scripts/link_apply

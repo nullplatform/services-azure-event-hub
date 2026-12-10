@@ -1,0 +1,130 @@
+#!/bin/bash
+# Sourced by every action script: action ids, static configuration, and the service's event hub.
+# shellcheck disable=SC2034  # the variables are read by the scripts that source this file
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+SERVICE_ID=$(echo "$CONTEXT" | jq -r '.service.id // empty')
+SERVICE_SLUG=$(echo "$CONTEXT" | jq -r '.service.slug // empty')
+ACTION_ID=$(echo "$CONTEXT" | jq -r '.id // empty')
+ACTION_TYPE=$(echo "$CONTEXT" | jq -r '.type // empty')
+LINK_ID=$(echo "$CONTEXT" | jq -r '.link.id // empty')
+[ -n "$SERVICE_ID" ] || die "service id missing from the action context"
+
+# --- Static configuration ----------------------------------------------------
+# values.yaml wins over the worker environment: a value set there is a pin. The
+# file is flat (key: "value"), so grep reads it without adding yq to the image.
+VALUES_FILE="$SERVICE_PATH/values.yaml"
+yaml_value() {
+  grep -E "^$1:" "$VALUES_FILE" 2>/dev/null | head -1 |
+    sed -E "s/^$1:[[:space:]]*//; s/[[:space:]]*#.*$//; s/^[\"']//; s/[\"']$//" || true
+}
+
+NAMESPACE_NAME=$(yaml_value eventhub_namespace)
+NAMESPACE_NAME="${NAMESPACE_NAME:-${EVENTHUB_NAMESPACE:-}}"
+RESOURCE_GROUP=$(yaml_value resource_group_name)
+RESOURCE_GROUP="${RESOURCE_GROUP:-${EVENTHUB_RESOURCE_GROUP:-${RESOURCE_GROUP:-}}}"
+# Azure identity of the worker. The azurerm provider and backend read ARM_*; a nullplatform
+# Azure agent and the AKS workload identity webhook set AZURE_*. Two modes:
+# - workload identity: the webhook mounts a federated token and sets AZURE_FEDERATED_TOKEN_FILE,
+#   AZURE_CLIENT_ID (the managed identity) and AZURE_TENANT_ID. No secret is involved, and it
+#   wins when present, so a leftover client secret in the agent's environment is ignored.
+# - service principal: ARM_CLIENT_SECRET or AZURE_CLIENT_SECRET.
+if [ -n "${AZURE_FEDERATED_TOKEN_FILE:-}" ]; then
+  [ -r "$AZURE_FEDERATED_TOKEN_FILE" ] || die "AZURE_FEDERATED_TOKEN_FILE='$AZURE_FEDERATED_TOKEN_FILE' is not readable: is the worker pod labelled azure.workload.identity/use=true?"
+  AZURE_AUTH_MODE="workload identity"
+  # The webhook's client id is the federated identity's; an ARM_CLIENT_ID of another app would not match.
+  export ARM_CLIENT_ID="${AZURE_CLIENT_ID:-${ARM_CLIENT_ID:-}}"
+  export ARM_TENANT_ID="${AZURE_TENANT_ID:-${ARM_TENANT_ID:-}}"
+  export ARM_USE_OIDC=true
+  export ARM_OIDC_TOKEN_FILE_PATH="$AZURE_FEDERATED_TOKEN_FILE"
+  unset ARM_CLIENT_SECRET
+else
+  AZURE_AUTH_MODE="client secret"
+  export ARM_CLIENT_ID="${ARM_CLIENT_ID:-${AZURE_CLIENT_ID:-}}"
+  export ARM_TENANT_ID="${ARM_TENANT_ID:-${AZURE_TENANT_ID:-}}"
+  export ARM_CLIENT_SECRET="${ARM_CLIENT_SECRET:-${AZURE_CLIENT_SECRET:-}}"
+  [ -n "$ARM_CLIENT_SECRET" ] || die "no Azure credentials: label the worker pod for workload identity (AZURE_FEDERATED_TOKEN_FILE) or set ARM_CLIENT_SECRET (README, Azure identity)"
+fi
+[ -n "$ARM_CLIENT_ID" ] || die "no Azure client id: set AZURE_CLIENT_ID or ARM_CLIENT_ID on the worker"
+[ -n "$ARM_TENANT_ID" ] || die "no Azure tenant: set AZURE_TENANT_ID or ARM_TENANT_ID on the worker"
+export AZURE_AUTH_MODE
+SUBSCRIPTION_ID="${ARM_SUBSCRIPTION_ID:-${AZURE_SUBSCRIPTION_ID:-}}"
+export ARM_SUBSCRIPTION_ID="$SUBSCRIPTION_ID"
+
+[ -n "$NAMESPACE_NAME" ] || die "no Event Hubs namespace: set EVENTHUB_NAMESPACE on the worker (README, Install)"
+[ -n "$RESOURCE_GROUP" ] || die "no resource group: set EVENTHUB_RESOURCE_GROUP (or RESOURCE_GROUP) on the worker"
+[ -n "$SUBSCRIPTION_ID" ] || die "no Azure subscription: set AZURE_SUBSCRIPTION_ID or ARM_SUBSCRIPTION_ID on the worker"
+# Azure namespace and resource group naming rules; both end up in resource ids.
+[[ "$NAMESPACE_NAME" =~ ^[A-Za-z][A-Za-z0-9-]{4,48}[A-Za-z0-9]$ ]] || die "invalid Event Hubs namespace name '$NAMESPACE_NAME'"
+[[ "$RESOURCE_GROUP" =~ ^[-A-Za-z0-9._()]{1,90}$ ]] || die "invalid resource group name '$RESOURCE_GROUP'"
+[[ "$SUBSCRIPTION_ID" =~ ^[0-9a-fA-F-]{36}$ ]] || die "invalid Azure subscription id '$SUBSCRIPTION_ID'"
+
+NAMESPACE_ID="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.EventHub/namespaces/$NAMESPACE_NAME"
+NAMESPACE_FQDN="$NAMESPACE_NAME.servicebus.windows.net"
+
+# --- The service's event hub -------------------------------------------------
+# On the service create, everything comes from the action parameters. Afterwards the
+# event hub name and the create-only settings are read from the stored service only:
+# a caller passing other attributes in an action cannot point the worker at someone
+# else's event hub.
+IS_SERVICE_CREATE=false
+if [ "$ACTION_TYPE" = "create" ] && [ -z "$LINK_ID" ]; then
+  IS_SERVICE_CREATE=true
+fi
+
+if [ "$IS_SERVICE_CREATE" = "true" ]; then
+  STORED='{}'
+else
+  STORED_RAW=$(np service read --id "$SERVICE_ID" --format json) ||
+    die "could not read service $SERVICE_ID"
+  STORED=$(echo "$STORED_RAW" | jq -c '.attributes // {}') ||
+    die "could not parse the attributes of service $SERVICE_ID"
+fi
+
+# A parameter of this action (flat or under .attributes), else the stored value.
+# Not `//` across the three: jq treats false as missing, so an explicit false would be lost.
+param() {
+  echo "$CONTEXT" | jq -c --arg k "$1" --argjson stored "$STORED" '
+    [.parameters[$k], .parameters.attributes[$k], $stored[$k]] | map(select(. != null)) | if length > 0 then .[0] else null end'
+}
+
+# <slug>-<first 8 alphanumerics of the service id>: unique in a namespace shared by
+# many services. Derived from the service alone, so an action after a create that
+# failed before storing the name still finds the event hub that create made.
+slug_part=$(printf '%s' "$SERVICE_SLUG" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g; s/--*/-/g; s/^[-._]*//' | cut -c1-200 | sed 's/[-._]*$//')
+id_part=$(printf '%s' "$SERVICE_ID" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | cut -c1-8)
+DERIVED_NAME="${slug_part:+$slug_part-}$id_part"
+
+if [ "$IS_SERVICE_CREATE" = "true" ]; then
+  EVENTHUB_NAME=$(param eventhub_name | jq -r '. // ""')
+  EVENTHUB_NAME="${EVENTHUB_NAME:-$DERIVED_NAME}"
+  PARTITION_COUNT=$(param partition_count | jq -r '. // 2')
+else
+  EVENTHUB_NAME=$(echo "$STORED" | jq -r --arg derived "$DERIVED_NAME" '.eventhub_name // $derived')
+  PARTITION_COUNT=$(echo "$STORED" | jq -r '.partition_count // 2')
+fi
+MESSAGE_RETENTION=$(param message_retention | jq -r '. // 1')
+
+EVENTHUB_ID="$NAMESPACE_ID/eventhubs/$EVENTHUB_NAME"
+
+export SERVICE_ID SERVICE_SLUG ACTION_ID ACTION_TYPE LINK_ID
+export NAMESPACE_NAME NAMESPACE_ID NAMESPACE_FQDN RESOURCE_GROUP SUBSCRIPTION_ID
+export EVENTHUB_NAME EVENTHUB_ID PARTITION_COUNT MESSAGE_RETENTION
+
+# Validates the event hub name before it reaches tofu. The link and delete paths only need it to exist.
+validate_name() {
+  [[ "$EVENTHUB_NAME" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]{0,254}[A-Za-z0-9])?$ ]] ||
+    die "invalid event hub name '$EVENTHUB_NAME'"
+}
+
+# The ranges the Standard tier accepts; the spec enforces them in the UI, this guards the API.
+validate_settings() {
+  [[ "$PARTITION_COUNT" =~ ^[0-9]+$ ]] && [ "$PARTITION_COUNT" -ge 1 ] && [ "$PARTITION_COUNT" -le 32 ] ||
+    die "partition_count must be between 1 and 32, got '$PARTITION_COUNT'"
+  [[ "$MESSAGE_RETENTION" =~ ^[0-9]+$ ]] && [ "$MESSAGE_RETENTION" -ge 1 ] && [ "$MESSAGE_RETENTION" -le 7 ] ||
+    die "message_retention must be between 1 and 7 days, got '$MESSAGE_RETENTION'"
+}

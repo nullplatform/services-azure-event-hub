@@ -1,0 +1,29 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# delete: refuses while applications are linked, then destroys the event hub (and its retained events).
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/lib/context"
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/lib/tofu"
+
+# EVENTHUB_NAME is the stored one, or the derived one when a create failed before storing
+# it: the import below finds the event hub that create may have left, and is a no-op
+# when there is none.
+validate_name
+
+"$SERVICE_PATH/scripts/assert_no_links"
+
+VARS=$(jq -n \
+  --arg subscription_id "$SUBSCRIPTION_ID" \
+  --arg resource_group_name "$RESOURCE_GROUP" \
+  --arg namespace_name "$NAMESPACE_NAME" \
+  --arg eventhub_name "$EVENTHUB_NAME" \
+  --argjson partition_count "$PARTITION_COUNT" \
+  '{subscription_id: $subscription_id, resource_group_name: $resource_group_name,
+    namespace_name: $namespace_name, eventhub_name: $eventhub_name,
+    partition_count: $partition_count}')
+
+# Deleting the event hub deletes its policies and consumer groups with it.
+run_tofu deployment "$SERVICE_ID/eventhub" destroy "$VARS" "azurerm_eventhub.this=$EVENTHUB_ID"
+echo "Deleted event hub $EVENTHUB_NAME from $NAMESPACE_NAME"
