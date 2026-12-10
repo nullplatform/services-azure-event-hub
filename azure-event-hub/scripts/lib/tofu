@@ -58,8 +58,17 @@ run_tofu() {
       "-backend-config=storage_account_name=$AZURE_TFSTATE_STORAGE_ACCOUNT"
       "-backend-config=container_name=$AZURE_TFSTATE_CONTAINER"
       "-backend-config=key=azure-event-hub/$state_key.tfstate"
+      # Blobs through Entra ID: the worker holds Storage Blob Data Contributor on the
+      # container, not the account's access keys (listKeys) the default would fetch.
+      "-backend-config=use_azuread_auth=true"
     )
-    echo "State: azurerm $AZURE_TFSTATE_STORAGE_ACCOUNT/$AZURE_TFSTATE_CONTAINER azure-event-hub/$state_key.tfstate"
+    if [ "${AZURE_AUTH_MODE:-}" = "workload identity" ]; then
+      init_args+=(
+        "-backend-config=use_oidc=true"
+        "-backend-config=oidc_token_file_path=$AZURE_FEDERATED_TOKEN_FILE"
+      )
+    fi
+    echo "State: azurerm $AZURE_TFSTATE_STORAGE_ACCOUNT/$AZURE_TFSTATE_CONTAINER azure-event-hub/$state_key.tfstate (${AZURE_AUTH_MODE:-client secret})"
   else
     local state_file="$SERVICE_PATH/output/state/$state_key.tfstate"
     mkdir -p "$(dirname "$state_file")"

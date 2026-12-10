@@ -5,7 +5,8 @@
 # policies (control plane), so the data-plane roles (Azure Event Hubs Data
 # Owner/Sender/Receiver) do not help. This module creates a custom role with
 # exactly those rights, scoped to the one namespace, and assigns it to the
-# worker's identity there; plus, when the OpenTofu state lives in Azure,
+# worker's identity there (created by identity.tf for workload identity, or
+# given as principal_id); plus, when the OpenTofu state lives in Azure,
 # Storage Blob Data Contributor on its container. Nothing at subscription
 # level: the service does not register resource providers.
 #
@@ -40,8 +41,10 @@ resource "azurerm_role_definition" "event_hub" {
 resource "azurerm_role_assignment" "event_hub" {
   scope              = var.eventhub_namespace_id
   role_definition_id = azurerm_role_definition.event_hub.role_definition_resource_id
-  principal_id       = var.principal_id
+  principal_id       = local.principal_id
   principal_type     = var.principal_type
+
+  depends_on = [terraform_data.identity_choice]
 }
 
 resource "azurerm_role_assignment" "tfstate" {
@@ -49,6 +52,8 @@ resource "azurerm_role_assignment" "tfstate" {
 
   scope                = var.tfstate_container_id
   role_definition_name = "Storage Blob Data Contributor"
-  principal_id         = var.principal_id
+  principal_id         = local.principal_id
   principal_type       = var.principal_type
+
+  depends_on = [terraform_data.identity_choice]
 }
