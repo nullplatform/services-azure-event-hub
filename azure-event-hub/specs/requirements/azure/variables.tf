@@ -84,3 +84,14 @@ variable "role_name" {
   type        = string
   default     = null
 }
+
+variable "app_identities_resource_group_id" {
+  description = "Resource id of the resource group where the k8s scopes create their managed identities (the scopes' IAM.AZURE.RESOURCE_GROUP, the worker's EVENTHUB_APP_IDENTITY_RESOURCE_GROUP). Set it to offer entra_id links: the worker gets Reader there, to check each identity a link grants, and Role Based Access Control Administrator on the namespace, limited by a condition to assigning the Event Hubs data roles to service principals. Null when no link uses entra_id."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.app_identities_resource_group_id == null || can(regex("(?i)^/subscriptions/[0-9a-f-]{36}/resourceGroups/[^/]+$", var.app_identities_resource_group_id))
+    error_message = "app_identities_resource_group_id must be null or a resource group id: /subscriptions/<id>/resourceGroups/<name>."
+  }
+}

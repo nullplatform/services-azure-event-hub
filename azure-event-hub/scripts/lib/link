@@ -8,7 +8,8 @@ LINK_SAFE_ID=$(printf '%s' "$LINK_ID" | tr -cd 'A-Za-z0-9-')
 POLICY_NAME="np-link-$LINK_SAFE_ID"
 CONSUMER_GROUP_NAME="np-link-$LINK_SAFE_ID"
 
-# link_vars <send> <listen>: the permissions module's variables as JSON.
+# link_vars <send> <listen> [<shared access policy>]: the permissions module's variables
+# as JSON. The policy is created for connection_string links only (default true).
 link_vars() {
   jq -n \
     --arg subscription_id "$SUBSCRIPTION_ID" \
@@ -17,9 +18,23 @@ link_vars() {
     --arg eventhub_name "$EVENTHUB_NAME" \
     --arg policy_name "$POLICY_NAME" \
     --arg consumer_group_name "$CONSUMER_GROUP_NAME" \
-    --argjson send "$1" --argjson listen "$2" \
+    --argjson send "$1" --argjson listen "$2" --argjson policy "${3:-true}" \
     '{subscription_id: $subscription_id, resource_group_name: $resource_group_name,
       namespace_name: $namespace_name, eventhub_name: $eventhub_name,
       policy_name: $policy_name, consumer_group_name: $consumer_group_name,
-      send: $send, listen: $listen}'
+      send: $send, listen: $listen, shared_access_policy: $policy}'
+}
+
+# Stores <attributes json> on the link, and <results json> (default: the same attributes) as
+# the results of this link action. When the action ends, nullplatform writes its results
+# over the link's attributes, and the results start as the action's parameters: written
+# explicitly, they keep what the worker decided (the authentication, the identities an
+# entra_id link granted) instead of what the form sent. Never pass a secret as results.
+store_link_attributes() {
+  local attrs="$1" results="${2:-$1}" out
+  np link patch --id "$LINK_ID" --body "$(jq -n --argjson attrs "$attrs" '{attributes: $attrs}')" >/dev/null ||
+    die "could not write the attributes of link $LINK_ID"
+  [ -n "$ACTION_ID" ] || die "the action id is missing from the context: the attributes of link $LINK_ID cannot be kept"
+  out=$(np link action update --link-id "$LINK_ID" --link-action-id "$ACTION_ID" --results "$results" --format json 2>&1) ||
+    die "could not write the results of action $ACTION_ID of link $LINK_ID, so the action's parameters would replace its attributes: $out"
 }

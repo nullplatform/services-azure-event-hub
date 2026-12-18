@@ -16,10 +16,20 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "required": [],
       "properties": {
+        "authentication": {
+          "type": "string",
+          "title": "Authentication",
+          "description": "How the application signs in. connection_string: a shared access policy for this link, handed over as a secret connection string. entra_id: no secret; the managed identity of each scope the link covers gets Azure Event Hubs Data Sender (Send) and Data Receiver (Listen) on the event hub, and the application signs in with it (needs scopes with IAM.MODE azure and IAM.IDENTITY scope)",
+          "enum": ["connection_string", "entra_id"],
+          "default": "connection_string",
+          "editableOn": ["create"],
+          "visibleOn": ["create", "read"],
+          "order": 0
+        },
         "permissions": {
           "type": "object",
           "title": "Permissions",
-          "description": "Rights of this application's shared access policy on the event hub. Listen also creates a consumer group for the application",
+          "description": "What the application can do on the event hub: the rights of its shared access policy, or the data roles of its identities with entra_id. Listen also creates a consumer group for the application",
           "properties": {
             "send": {
               "type": "boolean",
@@ -41,8 +51,11 @@
         "eventhub_connection_string": {
           "type": "string",
           "title": "Connection string",
-          "description": "Connection string of this link's shared access policy (includes EntityPath), exported as the secret <SERVICE_SLUG>_EVENTHUB_CONNECTION_STRING",
-          "export": {"type": "environment_variable", "secret": true},
+          "description": "Connection string of this link's shared access policy (includes EntityPath), exported as the secret <SERVICE_SLUG>_EVENTHUB_CONNECTION_STRING. Only with connection_string",
+          "export": {
+            "type": "environment_variable",
+            "secret": true
+          },
           "secret": true,
           "visibleOn": [],
           "editableOn": [],
@@ -78,10 +91,30 @@
         "policy_name": {
           "type": "string",
           "title": "Shared access policy",
-          "description": "Name of the policy this link created on the event hub",
+          "description": "Name of the policy this link created on the event hub. Only with connection_string",
           "visibleOn": ["read"],
           "editableOn": [],
           "order": 6
+        },
+        "eventhub_auth_mode": {
+          "type": "string",
+          "title": "Authentication mode",
+          "description": "connection_string or entra_id, exported as <SERVICE_SLUG>_EVENTHUB_AUTH_MODE",
+          "export": true,
+          "visibleOn": ["read"],
+          "editableOn": [],
+          "order": 7
+        },
+        "eventhub_identities": {
+          "type": "array",
+          "title": "Granted identities",
+          "description": "Managed identities this entra_id link granted data roles to ({name, principal_id, resource_id}); not exported",
+          "items": {
+            "type": "object"
+          },
+          "visibleOn": ["read"],
+          "editableOn": [],
+          "order": 8
         }
       }
     },
