@@ -13,3 +13,8 @@ eventhub_namespace: ""
 # Resource group of that namespace. Otherwise from $EVENTHUB_RESOURCE_GROUP, then
 # $RESOURCE_GROUP (the one a nullplatform Azure agent already carries).
 resource_group_name: ""
+
+# Resource group where the k8s scopes create their managed identities (their
+# IAM.AZURE.RESOURCE_GROUP). Needed by entra_id links only. Otherwise from
+# $EVENTHUB_APP_IDENTITY_RESOURCE_GROUP.
+app_identity_resource_group: ""

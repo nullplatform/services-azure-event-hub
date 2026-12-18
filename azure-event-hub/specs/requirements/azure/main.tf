@@ -57,3 +57,68 @@ resource "azurerm_role_assignment" "tfstate" {
 
   depends_on = [terraform_data.identity_choice]
 }
+
+# entra_id links (with app_identities_resource_group_id set).
+#
+# The worker reads each managed identity a scope published (that it exists, with the
+# published principal id and tags) before granting it anything.
+resource "azurerm_role_assignment" "app_identities" {
+  count = var.app_identities_resource_group_id == null ? 0 : 1
+
+  scope                = var.app_identities_resource_group_id
+  role_definition_name = "Reader"
+  principal_id         = local.principal_id
+  principal_type       = var.principal_type
+
+  depends_on = [terraform_data.identity_choice]
+}
+
+# ...and grants those identities the Event Hubs data roles on the event hubs of the
+# namespace. Role Based Access Control Administrator, under a condition: the worker can
+# only create and delete assignments of Azure Event Hubs Data Sender and Data Receiver,
+# to service principals (managed identities), so it can never hand out another role,
+# nor grant a role to a user or a group.
+locals {
+  eventhub_data_role_ids = join(", ", [
+    "2b629674-e913-4c01-ae53-ef4638d8f975", # Azure Event Hubs Data Sender
+    "a638d3c7-ab3a-418d-83e6-5f17a39d4fde", # Azure Event Hubs Data Receiver
+  ])
+}
+
+resource "azurerm_role_assignment" "data_roles" {
+  count = var.app_identities_resource_group_id == null ? 0 : 1
+
+  scope                = var.eventhub_namespace_id
+  role_definition_name = "Role Based Access Control Administrator"
+  principal_id         = local.principal_id
+  principal_type       = var.principal_type
+  description          = "nullplatform azure-event-hub: Event Hubs data roles for the identities of linked scopes"
+  condition_version    = "2.0"
+  condition            = <<-EOT
+    (
+     (
+      !(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})
+     )
+     OR
+     (
+      @Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${local.eventhub_data_role_ids}}
+      AND
+      @Request[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'}
+     )
+    )
+    AND
+    (
+     (
+      !(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})
+     )
+     OR
+     (
+      @Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${local.eventhub_data_role_ids}}
+      AND
+      @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'}
+     )
+    )
+  EOT
+
+  depends_on = [terraform_data.identity_choice]
+}

@@ -28,6 +28,12 @@ variable "consumer_group_name" {
   type        = string
 }
 
+variable "shared_access_policy" {
+  description = "Create the link's shared access policy (connection_string links). False for an entra_id link, whose identities get data roles instead"
+  type        = bool
+  default     = true
+}
+
 variable "send" {
   description = "Grant Send"
   type        = bool
