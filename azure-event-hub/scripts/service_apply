@@ -1,0 +1,48 @@
+#!/bin/bash
+# shellcheck source-path=SCRIPTDIR
+# create / update: the event hub of this service, inside the configured namespace.
+set -euo pipefail
+# shellcheck source=lib/context
+source "$SERVICE_PATH/scripts/lib/context"
+# shellcheck source=lib/tofu
+source "$SERVICE_PATH/scripts/lib/tofu"
+
+validate_name
+validate_settings
+echo "service=$SERVICE_ID action=$ACTION_TYPE eventhub=$EVENTHUB_NAME namespace=$NAMESPACE_NAME partitions=$PARTITION_COUNT retention=${MESSAGE_RETENTION}d"
+
+VARS=$(jq -n \
+  --arg subscription_id "$SUBSCRIPTION_ID" \
+  --arg resource_group_name "$RESOURCE_GROUP" \
+  --arg namespace_name "$NAMESPACE_NAME" \
+  --arg eventhub_name "$EVENTHUB_NAME" \
+  --argjson partition_count "$PARTITION_COUNT" \
+  --argjson message_retention "$MESSAGE_RETENTION" \
+  '{subscription_id: $subscription_id, resource_group_name: $resource_group_name,
+    namespace_name: $namespace_name, eventhub_name: $eventhub_name,
+    partition_count: $partition_count, message_retention: $message_retention}')
+
+# On update the event hub already belongs to this service: re-import it if the state was
+# lost, and refuse any change Azure can only make by recreating it.
+IMPORTS=()
+if [ "$IS_SERVICE_CREATE" = "false" ]; then
+  IMPORTS+=("azurerm_eventhub.this=$EVENTHUB_ID")
+  export TOFU_FORBID_REPLACE=true
+fi
+
+run_tofu deployment "$SERVICE_ID/eventhub" apply "$VARS" ${IMPORTS[@]+"${IMPORTS[@]}"}
+
+NAMESPACE_SKU=$(tofu -chdir="$TOFU_WORK_DIR" output -raw namespace_sku)
+
+ATTRIBUTES=$(jq -n \
+  --arg eventhub_name "$EVENTHUB_NAME" \
+  --argjson partition_count "$PARTITION_COUNT" \
+  --argjson message_retention "$MESSAGE_RETENTION" \
+  --arg namespace_name "$NAMESPACE_NAME" \
+  --arg namespace_fqdn "$NAMESPACE_FQDN" \
+  --arg namespace_sku "$NAMESPACE_SKU" \
+  '{eventhub_name: $eventhub_name, partition_count: $partition_count,
+    message_retention: $message_retention, namespace_name: $namespace_name,
+    namespace_fqdn: $namespace_fqdn, namespace_sku: $namespace_sku}')
+np service patch --id "$SERVICE_ID" --body "$(jq -n --argjson attrs "$ATTRIBUTES" '{attributes: $attrs}')" >/dev/null
+echo "Service attributes stored: event hub $EVENTHUB_NAME in $NAMESPACE_NAME ($NAMESPACE_SKU)"
