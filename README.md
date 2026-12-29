@@ -19,9 +19,17 @@ named `<SLUG>_EVENTHUB_*`, where `<SLUG>` is the service's slug in upper case.
 
 ## Links
 
-**Connect** (`unique`: one per application) creates, on the event hub (not on the namespace):
+**Connect** (`unique`: one per application) chooses, when linking, how the application signs in
+(**Authentication**, fixed afterwards):
 
-- a shared access policy named `np-link-<link id>`, with the rights chosen when linking:
+- `connection_string` (default): a shared access policy for the link, handed over as a secret.
+- `entra_id`: no secret. The managed identity of each scope the link covers gets data roles on the event hub,
+  and the application signs in with it. See [Entra ID](#entra-id).
+
+On the event hub (not on the namespace), the link creates:
+
+- with `connection_string`, a shared access policy named `np-link-<link id>`, with the rights chosen when
+  linking (with `entra_id`, the same rights become roles):
 
   | Permission | Default | Grants |
   | :---- | :---- | :---- |
@@ -36,13 +44,40 @@ case, so a service `orders-stream` delivers `ORDERS_STREAM_EVENTHUB_CONNECTION_S
 
 | Variable | Value |
 | :---- | :---- |
-| `<SLUG>_EVENTHUB_CONNECTION_STRING` | The policy's connection string (it carries `EntityPath=<event hub>`), as a secret variable |
+| `<SLUG>_EVENTHUB_AUTH_MODE` | `connection_string` or `entra_id` |
+| `<SLUG>_EVENTHUB_CONNECTION_STRING` | With `connection_string`: the policy's connection string (it carries `EntityPath=<event hub>`), as a secret variable |
 | `<SLUG>_EVENTHUB_NAMESPACE` | `<namespace>.servicebus.windows.net` |
 | `<SLUG>_EVENTHUB_NAME` | The event hub name |
 | `<SLUG>_EVENTHUB_CONSUMER_GROUP` | The application's consumer group. Empty when the link only sends |
 
 Unlinking deletes the policy, which revokes the connection string at once, and the consumer group with its
-offsets.
+offsets. An `entra_id` link's roles are revoked as described below.
+
+### Entra ID
+
+An `entra_id` link grants, **on the event hub**, Azure Event Hubs Data Sender (Send) and Data Receiver (Listen)
+to the managed identities of the scopes it covers:
+
+- a link to a scope covers that scope; a link to dimensions covers the application's scopes whose dimensions
+  include the link's (all of them without dimensions).
+- each scope publishes the identity it runs as in the `scope_identity` attribute of its service: the k8s scopes
+  of [nullplatform/scopes](https://github.com/nullplatform/scopes) do it with `IAM.MODE azure`. A scope
+  created before that publishes nothing until it is updated; update the link afterwards. The link never builds
+  identity names.
+- **each scope needs an identity of its own** (`IAM.IDENTITY: scope`). An identity several scopes share
+  (`IAM.IDENTITY: application`) is refused and the link grants nothing.
+- before granting, the worker checks that the value comes from the scope's own service, that the identity is in
+  the resource group of the scopes' identities (`EVENTHUB_APP_IDENTITY_RESOURCE_GROUP`), and that in Azure it
+  exists with the published principal id and carries the tags `application_id` of the link's application and
+  `scope_id` of the scope that published it.
+- the application signs in with its identity (with AKS workload identity, `DefaultAzureCredential` and the
+  namespace and event hub of the link); there is no connection string.
+- a link-update grants what the link covers now and revokes what it no longer covers. An unlink revokes both
+  roles of the identities the link covers or stored, whatever authentication its attributes say. Either one
+  revokes only identities verified in Azure as the own identity of a scope of its application (the
+  `application_id` and `scope_id` tags, with the stored principal id); an identity that no longer exists cannot
+  sign in, and its leftover assignment is not touched. The link is unique per application and each identity
+  belongs to one scope, so no other link holds these roles.
 
 **Azure limits per event hub** (Standard tier): **12 shared access policies**, so up to 12 linked
 applications, and **20 consumer groups**. A **Basic** namespace has no consumer groups besides `$Default`, so
@@ -77,6 +112,7 @@ The worker's environment, set by the organization when installing (see below):
 | `ARM_CLIENT_ID`, `ARM_CLIENT_SECRET`, `ARM_TENANT_ID` | client secret, instead | A service principal (`AZURE_*` names work too). Used only when there is no federated token |
 | `AZURE_TFSTATE_STORAGE_ACCOUNT`, `AZURE_TFSTATE_CONTAINER` | no, but set them beyond a trial | Where the OpenTofu state lives. Without them it stays on the worker's disk and is lost with the pod |
 | `AZURE_TFSTATE_RESOURCE_GROUP` | no | Resource group of that storage account; defaults to the namespace's |
+| `EVENTHUB_APP_IDENTITY_RESOURCE_GROUP` | for `entra_id` links | The resource group where the scopes create their managed identities (their `IAM.AZURE.RESOURCE_GROUP`) |
 
 [`values.yaml`](./azure-event-hub/values.yaml) can pin the namespace and resource group; a value there wins
 over the environment.
@@ -201,6 +237,14 @@ role with exactly these (granting **Contributor** there by hand works too):
 
 And `Storage Blob Data Contributor` on the tfstate container, when used. Nothing at subscription level:
 the provider does not register resource providers.
+
+For `entra_id` links, set `app_identities_resource_group_id` in the requirements module. The worker then also
+gets:
+
+- `Reader` on the resource group of the scopes' identities, to check each identity before granting it;
+- `Role Based Access Control Administrator` on the namespace, under a condition: it can only create and delete
+  assignments of Azure Event Hubs Data Sender and Data Receiver, and only to service principals (managed
+  identities). It cannot grant any other role, nor grant to users or groups.
 
 ## Local testing
 

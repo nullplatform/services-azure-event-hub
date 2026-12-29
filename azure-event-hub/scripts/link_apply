@@ -1,8 +1,15 @@
 #!/bin/bash
 # shellcheck source-path=SCRIPTDIR
-# link / link-update: a shared access policy for this link on the service's event hub, and,
-# when it listens, its own consumer group; handed to the application through the link's
-# exported attributes.
+# link / link-update: hands the event hub to the linked application through the link's
+# exported attributes (<SLUG>_EVENTHUB_NAMESPACE, _NAME, _CONSUMER_GROUP, _AUTH_MODE).
+# A link that listens gets its own consumer group. Then, by the authentication chosen
+# when linking:
+#
+# - connection_string: a shared access policy for this link on the event hub, exported as
+#   the secret _CONNECTION_STRING.
+# - entra_id: no secret. The link grants Azure Event Hubs Data Sender (Send) and Data
+#   Receiver (Listen) on the event hub to the managed identities the scopes it covers
+#   publish (README, Entra ID); the application signs in as its own identity.
 set -euo pipefail
 # shellcheck source=lib/context
 source "$SERVICE_PATH/scripts/lib/context"
@@ -15,8 +22,27 @@ source "$SERVICE_PATH/scripts/lib/link"
 [ -n "$(echo "$STORED" | jq -r '.eventhub_name // empty')" ] || die "the service has no event hub yet; wait for its creation to finish"
 validate_name
 
-# Permissions are set on the link create and fixed afterwards.
-PERMS=$(echo "$CONTEXT" | jq -c '.parameters.permissions // .parameters.attributes.permissions // .link.attributes.permissions // {}')
+# Chosen on the link's create; a link-update keeps the stored one, so a link never moves
+# between a shared access policy and identity grants. Links made before the setting use
+# a connection string.
+if [ "$ACTION_TYPE" = "create" ]; then
+  LINK_AUTHENTICATION=$(echo "$CONTEXT" | jq -r \
+    '.parameters.authentication // .parameters.attributes.authentication // .link.attributes.authentication // "connection_string"')
+else
+  LINK_AUTHENTICATION=$(echo "$CONTEXT" | jq -r '.link.attributes |
+    .authentication // .eventhub_auth_mode //
+    (if (.eventhub_identities // []) != [] then "entra_id" else "connection_string" end)')
+fi
+[[ "$LINK_AUTHENTICATION" =~ ^(connection_string|entra_id)$ ]] ||
+  die "authentication must be connection_string or entra_id, got '$LINK_AUTHENTICATION'"
+
+# Permissions are set on the link create and fixed afterwards: a link-update keeps the
+# stored ones, whatever its parameters say, so what was granted is also what is revoked.
+if [ "$ACTION_TYPE" = "create" ]; then
+  PERMS=$(echo "$CONTEXT" | jq -c '.parameters.permissions // .parameters.attributes.permissions // .link.attributes.permissions // {}')
+else
+  PERMS=$(echo "$CONTEXT" | jq -c '.link.attributes.permissions // {}')
+fi
 SEND=$(echo "$PERMS" | jq -r 'if .send == null then true else .send end')
 LISTEN=$(echo "$PERMS" | jq -r 'if .listen == null then true else .listen end')
 for v in "$SEND" "$LISTEN"; do
@@ -26,30 +52,104 @@ done
 if [ "$LISTEN" = "true" ] && [ "$(echo "$STORED" | jq -r '.namespace_sku // empty')" = "Basic" ]; then
   die "the namespace is Basic, which has no consumer groups besides \$Default: listening links need Standard or higher"
 fi
+PERMISSIONS=$(jq -nc --argjson s "$SEND" --argjson l "$LISTEN" '{send: $s, listen: $l}')
 
-echo "link=$LINK_ID eventhub=$EVENTHUB_NAME policy=$POLICY_NAME send=$SEND listen=$LISTEN consumer_group=$([ "$LISTEN" = "true" ] && echo "$CONSUMER_GROUP_NAME" || echo none)"
+if [ "$LINK_AUTHENTICATION" = "entra_id" ]; then
+  # shellcheck source=lib/identity
+  source "$SERVICE_PATH/scripts/lib/identity"
+  validate_identity_settings
+  POLICY=false
+else
+  POLICY=true
+fi
 
-VARS=$(link_vars "$SEND" "$LISTEN")
+echo "link=$LINK_ID eventhub=$EVENTHUB_NAME authentication=$LINK_AUTHENTICATION send=$SEND listen=$LISTEN consumer_group=$([ "$LISTEN" = "true" ] && echo "$CONSUMER_GROUP_NAME" || echo none)$([ "$POLICY" = "true" ] && echo " policy=$POLICY_NAME")"
+
+# The link's consumer group, and its shared access policy for a connection_string link.
+VARS=$(link_vars "$SEND" "$LISTEN" "$POLICY")
 IMPORTS=()
 if [ "$ACTION_TYPE" != "create" ]; then
-  IMPORTS+=("azurerm_eventhub_authorization_rule.this=$EVENTHUB_ID/authorizationRules/$POLICY_NAME")
+  [ "$POLICY" = "true" ] && IMPORTS+=("azurerm_eventhub_authorization_rule.this[0]=$EVENTHUB_ID/authorizationRules/$POLICY_NAME")
   [ "$LISTEN" = "true" ] && IMPORTS+=("azurerm_eventhub_consumer_group.this[0]=$EVENTHUB_ID/consumerGroups/$CONSUMER_GROUP_NAME")
 fi
 run_tofu permissions "$SERVICE_ID/links/$LINK_ID" apply "$VARS" ${IMPORTS[@]+"${IMPORTS[@]}"}
-
-CONNECTION_STRING=$(tofu -chdir="$TOFU_WORK_DIR" output -raw connection_string)
 CONSUMER_GROUP=$(tofu -chdir="$TOFU_WORK_DIR" output -raw consumer_group)
-[ -n "$CONNECTION_STRING" ] || die "the policy has no connection string"
 
+if [ "$LINK_AUTHENTICATION" = "connection_string" ]; then
+  CONNECTION_STRING=$(tofu -chdir="$TOFU_WORK_DIR" output -raw connection_string)
+  [ -n "$CONNECTION_STRING" ] || die "the policy has no connection string"
+
+  ATTRS=$(jq -n \
+    --argjson permissions "$PERMISSIONS" \
+    --arg connection_string "$CONNECTION_STRING" \
+    --arg namespace "$NAMESPACE_FQDN" \
+    --arg name "$EVENTHUB_NAME" \
+    --arg consumer_group "$CONSUMER_GROUP" \
+    --arg policy "$POLICY_NAME" \
+    '{authentication: "connection_string", permissions: $permissions,
+      eventhub_auth_mode: "connection_string", eventhub_connection_string: $connection_string,
+      eventhub_namespace: $namespace, eventhub_name: $name,
+      eventhub_consumer_group: $consumer_group, policy_name: $policy}')
+  # The results carry everything but the connection string, which stays on the link only.
+  store_link_attributes "$ATTRS" "$(echo "$ATTRS" | jq -c 'del(.eventhub_connection_string) + {eventhub_identities: []}')"
+  echo "Link $LINK_ID: eventhub_namespace=$NAMESPACE_FQDN eventhub_name=$EVENTHUB_NAME eventhub_consumer_group=${CONSUMER_GROUP:-none} eventhub_auth_mode=connection_string eventhub_connection_string=****"
+  exit 0
+fi
+
+LINK_JSON=$(current_link)
+LINK_APPLICATION_ID=$(application_of "$(echo "$LINK_JSON" | jq -r '.entity_nrn // ""')")
+IDENTITIES=$(link_identities "$LINK_JSON") || die "could not resolve the identities link $LINK_ID grants"
+COUNT=$(echo "$IDENTITIES" | jq 'length')
+echo "Link $LINK_ID: covers $COUNT identit$([ "$COUNT" -eq 1 ] && echo y || echo ies)$(echo "$IDENTITIES" |
+  jq -r 'if length > 0 then ": " + ([.[] | "\(.name) (\(.principal_id), scope \(.scopes | join(", ")))"] | join("; ")) else "" end')"
+if [ "$COUNT" -eq 0 ]; then
+  warn "link $LINK_ID covers no scope that publishes an Azure managed identity, so nothing is granted. Create the application's scopes with IAM.MODE azure (or update the existing ones), then update this link"
+fi
+
+# Each identity must exist in Azure at the published resource id, with the published
+# principal id and the tags of the link's application and of the scope that published it,
+# before anything is granted.
+while IFS= read -r identity; do
+  [ -n "$identity" ] || continue
+  resource=$(echo "$identity" | jq -r '.resource_id')
+  principal=$(echo "$identity" | jq -r '.principal_id')
+  scopes=$(echo "$identity" | jq -r '.scopes | join(", ")')
+  rc=0
+  lookup_identity "$resource" "$principal" "$LINK_APPLICATION_ID" "$(echo "$identity" | jq -c '.scopes')" || rc=$?
+  [ "$rc" -ne 2 ] ||
+    die "managed identity $resource, published by scope(s) $scopes, does not exist in Azure: update the scope(s) so they publish their current identity, then this link"
+  [ "$rc" -ne 3 ] ||
+    die "managed identity $resource, published by scope(s) $scopes, does not have the published principal id $principal: update the scope(s) so they publish their current identity, then this link"
+  [ "$rc" -ne 4 ] ||
+    die "managed identity $resource, published by scope(s) $scopes, is not tagged as the identity of a single scope of application $LINK_APPLICATION_ID (application_id and scope_id): it is not granted. entra_id links need IAM.IDENTITY scope"
+done < <(echo "$IDENTITIES" | jq -c '.[]')
+
+CURRENT_GRANTS=$(grants_of "$IDENTITIES" "$PERMISSIONS")
+while read -r principal role; do
+  [ -n "$principal" ] || continue
+  grant_role "$principal" "$role"
+done <<<"$CURRENT_GRANTS"
+
+# What this link granted before and no longer covers (a scope gone, the link's dimensions
+# or the scope's identity changed).
+# Only identities of this application, verified in Azure, are revoked (owned_identities).
+STORED_IDENTITIES=$(stored_identities "$LINK_JSON" | jq -c --argjson current "$IDENTITIES" \
+  '[.[] | select(.principal_id as $p | $current | map(.principal_id) | index($p) | not)]')
+STORED_IDENTITIES=$(owned_identities "$STORED_IDENTITIES")
+STALE=$(comm -23 <(grants_of "$STORED_IDENTITIES" "$PERMISSIONS" | sort -u) <(printf '%s\n' "$CURRENT_GRANTS" | sed '/^$/d' | sort -u))
+NAMES=$(jq -nc --argjson a "$STORED_IDENTITIES" --argjson b "$IDENTITIES" '$a + $b | map({(.principal_id): .name}) | add // {}')
+revoke_roles "$STALE" "$NAMES"
+
+# Not exported: only what to revoke on a later link-update or unlink.
+GRANTED=$(echo "$IDENTITIES" | jq -c 'map({name, principal_id, resource_id})')
 ATTRS=$(jq -n \
-  --argjson permissions "$(jq -n --argjson s "$SEND" --argjson l "$LISTEN" '{send: $s, listen: $l}')" \
-  --arg connection_string "$CONNECTION_STRING" \
+  --argjson permissions "$PERMISSIONS" \
   --arg namespace "$NAMESPACE_FQDN" \
   --arg name "$EVENTHUB_NAME" \
   --arg consumer_group "$CONSUMER_GROUP" \
-  --arg policy "$POLICY_NAME" \
-  '{permissions: $permissions, eventhub_connection_string: $connection_string,
-    eventhub_namespace: $namespace, eventhub_name: $name,
-    eventhub_consumer_group: $consumer_group, policy_name: $policy}')
-np link patch --id "$LINK_ID" --body "$(jq -n --argjson attrs "$ATTRS" '{attributes: $attrs}')" >/dev/null
-echo "Link $LINK_ID: eventhub_namespace=$NAMESPACE_FQDN eventhub_name=$EVENTHUB_NAME eventhub_consumer_group=${CONSUMER_GROUP:-none} eventhub_connection_string=****"
+  --argjson identities "$GRANTED" \
+  '{authentication: "entra_id", permissions: $permissions, eventhub_auth_mode: "entra_id",
+    eventhub_namespace: $namespace, eventhub_name: $name, eventhub_consumer_group: $consumer_group,
+    eventhub_identities: $identities}')
+store_link_attributes "$ATTRS"
+echo "Link $LINK_ID: eventhub_namespace=$NAMESPACE_FQDN eventhub_name=$EVENTHUB_NAME eventhub_consumer_group=${CONSUMER_GROUP:-none} eventhub_auth_mode=entra_id, $COUNT identit$([ "$COUNT" -eq 1 ] && echo y || echo ies) granted ($(link_roles "$PERMISSIONS" | paste -sd' ' -))"

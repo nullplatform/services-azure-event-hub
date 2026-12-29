@@ -27,6 +27,9 @@ NAMESPACE_NAME=$(yaml_value eventhub_namespace)
 NAMESPACE_NAME="${NAMESPACE_NAME:-${EVENTHUB_NAMESPACE:-}}"
 RESOURCE_GROUP=$(yaml_value resource_group_name)
 RESOURCE_GROUP="${RESOURCE_GROUP:-${EVENTHUB_RESOURCE_GROUP:-${RESOURCE_GROUP:-}}}"
+# entra_id links: where the scopes create their managed identities (their IAM.AZURE.RESOURCE_GROUP).
+APP_IDENTITY_RESOURCE_GROUP=$(yaml_value app_identity_resource_group)
+APP_IDENTITY_RESOURCE_GROUP="${APP_IDENTITY_RESOURCE_GROUP:-${EVENTHUB_APP_IDENTITY_RESOURCE_GROUP:-}}"
 # Azure identity of the worker. The azurerm provider and backend read ARM_*; a nullplatform
 # Azure agent and the AKS workload identity webhook set AZURE_*. Two modes:
 # - workload identity: the webhook mounts a federated token and sets AZURE_FEDERATED_TOKEN_FILE,
@@ -112,7 +115,7 @@ MESSAGE_RETENTION=$(param message_retention | jq -r '. // 1')
 EVENTHUB_ID="$NAMESPACE_ID/eventhubs/$EVENTHUB_NAME"
 
 export SERVICE_ID SERVICE_SLUG ACTION_ID ACTION_TYPE LINK_ID
-export NAMESPACE_NAME NAMESPACE_ID NAMESPACE_FQDN RESOURCE_GROUP SUBSCRIPTION_ID
+export NAMESPACE_NAME NAMESPACE_ID NAMESPACE_FQDN RESOURCE_GROUP SUBSCRIPTION_ID APP_IDENTITY_RESOURCE_GROUP
 export EVENTHUB_NAME EVENTHUB_ID PARTITION_COUNT MESSAGE_RETENTION
 
 # Validates the event hub name before it reaches tofu. The link and delete paths only need it to exist.

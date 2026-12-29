@@ -9,10 +9,12 @@ output "role_name" {
 }
 
 output "role_assignment_ids" {
-  description = "Ids of the role assignments made to the worker's identity: the namespace one, and the tfstate container one when tfstate_container_id is set."
+  description = "Ids of the role assignments made to the worker's identity: the namespace one, the tfstate container one when tfstate_container_id is set, and the two of entra_id links (Reader on the identities, data roles on the namespace) when app_identities_resource_group_id is set."
   value = compact([
     azurerm_role_assignment.event_hub.id,
     try(azurerm_role_assignment.tfstate[0].id, ""),
+    try(azurerm_role_assignment.app_identities[0].id, ""),
+    try(azurerm_role_assignment.data_roles[0].id, ""),
   ])
 }
 

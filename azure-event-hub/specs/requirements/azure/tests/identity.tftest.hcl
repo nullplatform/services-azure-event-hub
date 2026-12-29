@@ -89,3 +89,42 @@ run "none_is_rejected" {
   command         = plan
   expect_failures = [terraform_data.identity_choice]
 }
+
+run "entra_id_links_are_off_by_default" {
+  command = plan
+  variables {
+    principal_id = "44444444-4444-4444-4444-444444444444"
+  }
+  assert {
+    condition     = length(azurerm_role_assignment.app_identities) == 0 && length(azurerm_role_assignment.data_roles) == 0
+    error_message = "without app_identities_resource_group_id the worker gets no entra_id role"
+  }
+}
+
+run "entra_id_links_grant_only_the_data_roles_to_service_principals" {
+  command = plan
+  variables {
+    principal_id                     = "44444444-4444-4444-4444-444444444444"
+    app_identities_resource_group_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-identities"
+  }
+  assert {
+    condition     = azurerm_role_assignment.app_identities[0].role_definition_name == "Reader" && azurerm_role_assignment.app_identities[0].scope == "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-identities"
+    error_message = "the worker reads the identities' resource group"
+  }
+  assert {
+    condition = (
+      azurerm_role_assignment.data_roles[0].scope == var.eventhub_namespace_id &&
+      azurerm_role_assignment.data_roles[0].role_definition_name == "Role Based Access Control Administrator" &&
+      azurerm_role_assignment.data_roles[0].condition_version == "2.0"
+    )
+    error_message = "the data roles are delegated on the namespace, under a condition"
+  }
+  assert {
+    condition = (
+      strcontains(azurerm_role_assignment.data_roles[0].condition, "2b629674-e913-4c01-ae53-ef4638d8f975, a638d3c7-ab3a-418d-83e6-5f17a39d4fde") &&
+      length(regexall("StringEqualsIgnoreCase \\{'ServicePrincipal'\\}", azurerm_role_assignment.data_roles[0].condition)) == 2 &&
+      length(regexall("GuidEquals", azurerm_role_assignment.data_roles[0].condition)) == 2
+    )
+    error_message = "the condition limits writes and deletes to the two data roles and to service principals"
+  }
+}

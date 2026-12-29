@@ -1,6 +1,6 @@
 output "connection_string" {
-  description = "Primary connection string of the link's policy (carries EntityPath=<event hub>)"
-  value       = azurerm_eventhub_authorization_rule.this.primary_connection_string
+  description = "Primary connection string of the link's policy (carries EntityPath=<event hub>); empty for an entra_id link"
+  value       = try(azurerm_eventhub_authorization_rule.this[0].primary_connection_string, "")
   sensitive   = true
 }
 
